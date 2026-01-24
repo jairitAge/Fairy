@@ -1,17 +1,3 @@
-"""
-Summarize reuse reports produced by batch_export_reuse_blocks.py.
-
-For each layer dir under --root, and for each report file:
-  reuse_U_bit1.md, reuse_U_bit0.md, reuse_W_bit1.md, reuse_W_bit0.md
-extract each block with denom=2048 on the "col" axis, pick the top-16
-components by size, sum their sizes, and record their bases.
-
-Outputs a Markdown table.
-
-Usage:
-  python summarize_reuse_blocks.py --root dumps_reuse_blocks --output reuse_summary.md
-"""
-
 import argparse
 import re
 from pathlib import Path
