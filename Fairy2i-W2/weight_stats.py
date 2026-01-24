@@ -1,12 +1,3 @@
-"""
-List all parameter shapes for a HF causal LM checkpoint and save to CSV.
-
-Usage:
-  python weight_stats.py \
-    --model_path /root/autodl-tmp/checkpoints/PKULab1806/Fairy2i-W2 \
-    --output weights_stats.csv
-"""
-
 import argparse
 from pathlib import Path
 
