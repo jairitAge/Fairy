@@ -1,18 +1,3 @@
-"""
-Analyze reuse on 2-bit code CSVs (axis/sign).
-
-Code format per element (string of two bits):
-  bit1 = axis (0=real, 1=imag)
-  bit0 = sign (0=positive/zero, 1=negative)
-
-Equivalence rules between two rows/cols:
-  - identical: axis equal AND sign equal
-  - global sign flip: axis equal AND sign all flipped
-  - per-axis compatible: axis equal AND for each axis (real/imag) the signs
-    are either identical or all flipped within that axis (can differ between axes)
-    e.g. [01,01,10,10] vs [00,00,10,10] (real flipped, imag same) are compatible.
-"""
-
 import argparse
 from pathlib import Path
 
