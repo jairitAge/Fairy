@@ -1,27 +1,3 @@
-"""
-Batch export PhaseQuant V1 code (U/W) for eligible Linear layers and run 1-bit reuse
-analysis on four row windows (start / ~1/3 / ~2/3 / end), each window size 8 x 2048.
-
-Pipeline per layer:
- 1) Decompose weight (2n x 2m) -> U/W real/imag.
- 2) PhaseQuant V1 code (±1/0) -> bit2 strings, plus bit1 (axis) / bit0 (sign) CSVs.
- 3) On four row windows (start / ~1/3 / ~2/3 / end), each of size rows 8 and cols 2048
-    (columns start at 0), run 1-bit reuse (identical or 1-bit off, no flip) for bit1/bit0.
-
-Outputs are placed under {output_dir}/{layer_name_sanitized}/:
-  - {safe}_U_code_bit2_01.csv, {safe}_W_code_bit2_01.csv
-  - {safe}_U_bit1.csv, {safe}_U_bit0.csv, {safe}_W_bit1.csv, {safe}_W_bit0.csv
-  - reuse_U_bit1.md / reuse_U_bit0.md / reuse_W_bit1.md / reuse_W_bit0.md
-
-Usage (example):
-  python batch_export_reuse_blocks.py \
-    --model_path /root/autodl-tmp/checkpoints/PKULab1806/Fairy2i-W2 \
-    --output_dir dumps_reuse_blocks \
-    --device_map cpu \
-    --dtype bfloat16 \
-    --max_layers 50
-"""
-
 import argparse
 import math
 from pathlib import Path
