@@ -1,26 +1,3 @@
-"""
-Activation outlier probe for LLaMA-like models (q_proj / gate_proj).
-
-What it does:
-- Load a HF causal LM checkpoint (e.g., Fairy2i-W2 / LLaMA-2-7b).
-- Sample >=100 texts from a dataset (wikitext-2 as default; can switch to c4).
-- Hook the inputs to selected Linear layers (q_proj and gate_proj at layers 0/15/31 by default).
-- For each channel (hidden size), track:
-    * max absolute activation across all samples
-    * how often it exceeds a fixed threshold (default 20.0)
-    * group-wise outlier sets and IoU across groups
-- Emit a Markdown report and a CSV with per-channel stats for each probed layer.
-
-Usage (example):
-  python analyze_activation_outliers.py \
-    --model_path /root/autodl-tmp/checkpoints/PKULab1806/Fairy2i-W2 \
-    --dataset wikitext \
-    --num_samples 120 \
-    --seq_len 256 \
-    --layers 0 15 31 \
-    --output_dir out_activation_stats
-"""
-
 import argparse
 import math
 from pathlib import Path
