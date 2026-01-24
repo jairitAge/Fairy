@@ -1,10 +1,3 @@
-"""
-Batch export PhaseQuant V1 code/bit2 for multiple Linear layers and run reuse analysis.
-
-Usage:
-  python batch_export_analyze.py --model_path /root/autodl-tmp/checkpoints/PKULab1806/Fairy2i-W2 --output_dir dumps_batch --max_layers 50 --device cpu
-"""
-
 import argparse
 import math
 from pathlib import Path
