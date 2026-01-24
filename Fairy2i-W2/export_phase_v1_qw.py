@@ -1,10 +1,3 @@
-"""
-Export PhaseQuant V1 quantized weights (qw_real/qw_imag) and a combined view.
-
-Outputs four CSVs (real/imag for U and W) and two combined CSVs where each
-element is rendered like "0.5-0.2i".
-"""
-
 import argparse
 import math
 from pathlib import Path
