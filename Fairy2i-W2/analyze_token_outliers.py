@@ -1,31 +1,3 @@
-"""
-Per-token activation outlier probe for LLaMA-like models (q_proj / gate_proj).
-
-What it does:
-- Load a HF causal LM checkpoint.
-- Optionally replace Linear with PhaseQuant V1 (complex) QAT modules.
-- Run N prompts, capture the *input* to selected Linear layers for every token.
-- For each layer/module:
-    * compute per-channel mean/std over all tokens (abs value)
-    * dynamic threshold = mean + 3*std
-    * coverage = fraction of tokens whose abs activation exceeds the threshold
-    * list "high-prob outlier" channels whose coverage >= coverage_threshold
-- Emit:
-    * CSV per module with channel-wise stats (mean, std, threshold, coverage, exceed_count)
-    * Markdown summary with top-K coverage channels + high-prob set
-
-Usage (example):
-  python analyze_token_outliers.py \
-    --model_path /root/autodl-tmp/checkpoints/PKULab1806/Fairy2i-W2 \
-    --dataset wikitext \
-    --num_samples 50 \
-    --seq_len 256 \
-    --layers 0 15 31 \
-    --replace_complex_v1 \
-    --coverage_threshold 0.1 \
-    --output_dir out_token_outliers
-"""
-
 import argparse
 from pathlib import Path
 from typing import Dict, List
