@@ -1,13 +1,3 @@
-"""
-Analyze reuse on 1-bit code CSV (values in {0,1}), e.g., bit1 or bit0 alone.
-
-Checks row/col pairs that are:
-  - identical (exactly equal)
-  - flipped (all bits inverted 0<->1)
-
-Supports窗口/分块、Markdown输出、并查集统计（组件基于 identical 或 flipped）。
-"""
-
 import argparse
 from pathlib import Path
 
