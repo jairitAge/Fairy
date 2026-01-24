@@ -1,15 +1,3 @@
-"""
-Split a 2-bit code CSV (e.g., *_code_bit2.csv) into bit1 (axis) and bit0 (sign) CSVs.
-
-Code format per element: two characters "ab"
-  - a (bit1) = axis (0=real, 1=imag)
-  - b (bit0) = sign (0=positive/zero, 1=negative)
-
-Usage:
-  python split_bit2.py --csv dumps/U_code_bit2.csv --out_prefix dumps/U_code_split
-Generates dumps/U_code_split_bit1.csv and dumps/U_code_split_bit0.csv
-"""
-
 import argparse
 from pathlib import Path
 
