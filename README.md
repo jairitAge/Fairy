@@ -31,7 +31,7 @@
     - `--allow_oneoff`：Hamming<=1 也算匹配（并查集方式）。  
     - `--base_oneoff`：以基准向量贪心分组，仅允许与基准 Hamming<=1。  
   - 输出（Markdown）：
-    - 每块/全矩阵：`pairs`（配对数）、`identical`、`flipped`、`total_reuse`、`component_reuse`、`component_reuse_extra（只需要看这个）`、`total_nodes`；百分比已计算。
+    - 每块/全矩阵：`pairs`（配对数）、`identical`、`flipped`、`total_reuse`、`component_reuse`、`component_reuse_extra（只需要看这个，相当于复用率）`、`total_nodes`；百分比已计算。
     - 若 `--dump_components`：列出每个组件的 `size`、`idx`（成员索引）、`codes`（二进制字符串），并提供按 size 排序的 `components_sorted_by_size`。
     - 当 `--base_oneoff`：组件里会标注 `base=`，表示该组的基准向量索引。
   - 用法示例：  
