@@ -1,8 +1,29 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from quantization import BitNetQuantSTE, PhaseQuantSTE, PhaseQuantSTE_V2, PhaseQuantSTE_V3, PhaseQuantSTE_V4
-import math
+
+# 兼容包内/脚本直接运行的导入
+try:
+    from model_module.quantization import (
+        BitNetQuantSTE,
+        PhaseQuantSTE,
+        PhaseQuantSTE_V2,
+        PhaseQuantSTE_V3,
+        PhaseQuantSTE_V4,
+        quantize_complex_tensor_code,
+        fake_fp8_e4m3,
+    )
+except ImportError:
+    from quantization import (
+        BitNetQuantSTE,
+        PhaseQuantSTE,
+        PhaseQuantSTE_V2,
+        PhaseQuantSTE_V3,
+        PhaseQuantSTE_V4,
+        quantize_complex_tensor_code,
+        fake_fp8_e4m3,
+    )
 
 class QATLinearBitNet(nn.Linear):
     """BitNet QAT linear layer"""
@@ -31,7 +52,7 @@ class QATLinearComplexPhaseV1(nn.Linear):
         W_re = 0.5 * (A11 - A22)
         W_im = 0.5 * (A12 + A21)
         
-        U_re_q, U_im_q = PhaseQƒuantSTE.apply(U_re, U_im)
+        U_re_q, U_im_q = PhaseQuantSTE.apply(U_re, U_im)
         W_re_q, W_im_q = PhaseQuantSTE.apply(W_re, W_im)
         
         A11_q = W_re_q + U_re_q
@@ -44,6 +65,44 @@ class QATLinearComplexPhaseV1(nn.Linear):
         A_quant = torch.cat([A_quant_top, A_quant_bottom], dim=0)
 
         return F.linear(x, A_quant, self.bias)
+
+class QATLinearComplexPhaseV1Split(nn.Linear):
+    """Complex-Phase V1 QAT linear layer (分块乘法，不拼整矩阵)"""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.in_features % 2 != 0 or self.out_features % 2 != 0:
+            raise ValueError("Complex-Phase QAT requires even in/out features for Linear layers.")
+
+    def forward(self, x):
+        A = self.weight
+        n, m = A.shape[0] // 2, A.shape[1] // 2
+        A11, A12 = A[:n, :m], A[:n, m:]
+        A21, A22 = A[n:, :m], A[n:, m:]
+
+        U_re = 0.5 * (A11 + A22)
+        U_im = 0.5 * (A21 - A12)
+        W_re = 0.5 * (A11 - A22)
+        W_im = 0.5 * (A12 + A21)
+
+        U_re_q, U_im_q = PhaseQuantSTE.apply(U_re, U_im)
+        W_re_q, W_im_q = PhaseQuantSTE.apply(W_re, W_im)
+
+        x1, x2 = x[:, :m], x[:, m:]
+
+        # W 分支
+        yW_top = x1 @ W_re_q.t() + x2 @ W_im_q.t()
+        yW_bot = x1 @ W_im_q.t() + x2 @ (-W_re_q).t()
+
+        # U 分支
+        yU_top = x1 @ U_re_q.t() + x2 @ (-U_im_q).t()
+        yU_bot = x1 @ U_im_q.t() + x2 @ U_re_q.t()
+
+        y_top = yW_top + yU_top
+        y_bot = yW_bot + yU_bot
+        y = torch.cat([y_top, y_bot], dim=1)
+        if self.bias is not None:
+            y = y + self.bias
+        return y
 
 class QATLinearComplexPhaseV2(nn.Linear):
     """Complex-Phase V2 QAT linear layer (1-step residual)"""
@@ -77,6 +136,147 @@ class QATLinearComplexPhaseV2(nn.Linear):
 
         return F.linear(x, A_quant, self.bias)
 
+class QATLinearComplexPhaseV2Split(nn.Linear):
+    """Complex-Phase V2 QAT linear layer (1-step residual, split multiply)"""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.in_features % 2 != 0 or self.out_features % 2 != 0:
+            raise ValueError("Complex-Phase QAT requires even in/out features for Linear layers.")
+
+    def forward(self, x):
+        A = self.weight
+        n, m = A.shape[0] // 2, A.shape[1] // 2
+        A11, A12 = A[:n, :m], A[:n, m:]
+        A21, A22 = A[n:, :m], A[n:, m:]
+
+        U_re = 0.5 * (A11 + A22)
+        U_im = 0.5 * (A21 - A12)
+        W_re = 0.5 * (A11 - A22)
+        W_im = 0.5 * (A12 + A21)
+
+        U_re_q, U_im_q = PhaseQuantSTE_V2.apply(U_re, U_im)
+        W_re_q, W_im_q = PhaseQuantSTE_V2.apply(W_re, W_im)
+
+        x1, x2 = x[:, :m], x[:, m:]
+
+        # W branch
+        yW_top = x1 @ W_re_q.t() + x2 @ W_im_q.t()
+        yW_bot = x1 @ W_im_q.t() + x2 @ (-W_re_q).t()
+
+        # U branch
+        yU_top = x1 @ U_re_q.t() + x2 @ (-U_im_q).t()
+        yU_bot = x1 @ U_im_q.t() + x2 @ U_re_q.t()
+
+        y_top = yW_top + yU_top
+        y_bot = yW_bot + yU_bot
+        y = torch.cat([y_top, y_bot], dim=1)
+        if self.bias is not None:
+            y = y + self.bias
+        return y
+
+class QATLinearComplexPhaseV2SplitTwoStage(nn.Linear):
+    """Complex-Phase V2 两阶段拆分版：分别存 o1/o2 的码与 scale，前向两路累加"""
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.in_features % 2 != 0 or self.out_features % 2 != 0:
+            raise ValueError("Complex-Phase QAT requires even in/out features for Linear layers.")
+        self._quant_ready = False
+
+    def _fake_fp8(self, t: torch.Tensor):
+        return fake_fp8_e4m3(t)
+
+    @torch.no_grad()
+    def _prepare_codes(self):
+        if self._quant_ready:
+            return
+        A = self.weight
+        n, m = A.shape[0] // 2, A.shape[1] // 2
+        A11, A12 = A[:n, :m], A[:n, m:]
+        A21, A22 = A[n:, :m], A[n:, m:]
+
+        U_re = 0.5 * (A11 + A22)
+        U_im = 0.5 * (A21 - A12)
+        W_re = 0.5 * (A11 - A22)
+        W_im = 0.5 * (A12 + A21)
+
+        # stage1
+        U_re_c1, U_im_c1, U_re_s1, U_im_s1 = quantize_complex_tensor_code(U_re, U_im)
+        W_re_c1, W_im_c1, W_re_s1, W_im_s1 = quantize_complex_tensor_code(W_re, W_im)
+
+        U_re_s1_fp8 = self._fake_fp8(U_re_s1)
+        U_im_s1_fp8 = self._fake_fp8(U_im_s1)
+        W_re_s1_fp8 = self._fake_fp8(W_re_s1)
+        W_im_s1_fp8 = self._fake_fp8(W_im_s1)
+
+        # residual
+        U_re_res = U_re - U_re_c1 * U_re_s1
+        U_im_res = U_im - U_im_c1 * U_im_s1
+        W_re_res = W_re - W_re_c1 * W_re_s1
+        W_im_res = W_im - W_im_c1 * W_im_s1
+
+        # stage2
+        U_re_c2, U_im_c2, U_re_s2, U_im_s2 = quantize_complex_tensor_code(U_re_res, U_im_res)
+        W_re_c2, W_im_c2, W_re_s2, W_im_s2 = quantize_complex_tensor_code(W_re_res, W_im_res)
+
+        U_re_s2_fp8 = self._fake_fp8(U_re_s2)
+        U_im_s2_fp8 = self._fake_fp8(U_im_s2)
+        W_re_s2_fp8 = self._fake_fp8(W_re_s2)
+        W_im_s2_fp8 = self._fake_fp8(W_im_s2)
+
+        # 保存 code 与 scale
+        self.U_re_c1 = U_re_c1
+        self.U_im_c1 = U_im_c1
+        self.W_re_c1 = W_re_c1
+        self.W_im_c1 = W_im_c1
+        self.U_re_s1 = U_re_s1_fp8
+        self.U_im_s1 = U_im_s1_fp8
+        self.W_re_s1 = W_re_s1_fp8
+        self.W_im_s1 = W_im_s1_fp8
+
+        self.U_re_c2 = U_re_c2
+        self.U_im_c2 = U_im_c2
+        self.W_re_c2 = W_re_c2
+        self.W_im_c2 = W_im_c2
+        self.U_re_s2 = U_re_s2_fp8
+        self.U_im_s2 = U_im_s2_fp8
+        self.W_re_s2 = W_re_s2_fp8
+        self.W_im_s2 = W_im_s2_fp8
+
+        self._quant_ready = True
+
+    def forward(self, x):
+        self._prepare_codes()
+        A = self.weight
+        n, m = A.shape[0] // 2, A.shape[1] // 2
+        x1, x2 = x[:, :m], x[:, m:]
+
+        def block_gemm(x1, x2, W_re_c, W_im_c, U_re_c, U_im_c, W_re_s, W_im_s, U_re_s, U_im_s):
+            # W branch
+            yW_top = x1 @ (W_re_c * W_re_s).t() + x2 @ (W_im_c * W_im_s).t()
+            yW_bot = x1 @ (W_im_c * W_im_s).t() + x2 @ (-(W_re_c * W_re_s)).t()
+            # U branch
+            yU_top = x1 @ (U_re_c * U_re_s).t() + x2 @ (-(U_im_c * U_im_s)).t()
+            yU_bot = x1 @ (U_im_c * U_im_s).t() + x2 @ (U_re_c * U_re_s).t()
+            y_top = yW_top + yU_top
+            y_bot = yW_bot + yU_bot
+            return y_top, y_bot
+
+        y1_top, y1_bot = block_gemm(
+            x1, x2,
+            self.W_re_c1, self.W_im_c1, self.U_re_c1, self.U_im_c1,
+            self.W_re_s1, self.W_im_s1, self.U_re_s1, self.U_im_s1
+        )
+        y2_top, y2_bot = block_gemm(
+            x1, x2,
+            self.W_re_c2, self.W_im_c2, self.U_re_c2, self.U_im_c2,
+            self.W_re_s2, self.W_im_s2, self.U_re_s2, self.U_im_s2
+        )
+        y_top = y1_top + y2_top
+        y_bot = y1_bot + y2_bot
+        y = torch.cat([y_top, y_bot], dim=1)
+        if self.bias is not None:
+            y = y + self.bias
+        return y
 class QATLinearComplexPhaseV3(nn.Linear):
     """Complex-Phase V3 QAT linear layer (2-step residual)"""
     def __init__(self, *args, **kwargs):
@@ -144,7 +344,10 @@ class QATLinearComplexPhaseV4(nn.Linear):
 METHOD_MAP = {
     'bitnet': QATLinearBitNet,
     'complex_phase_v1': QATLinearComplexPhaseV1,
+    'complex_phase_v1_split': QATLinearComplexPhaseV1Split,
     'complex_phase_v2': QATLinearComplexPhaseV2,
+    'complex_phase_v2_split': QATLinearComplexPhaseV2Split,
+    'complex_phase_v2_split_two_stage': QATLinearComplexPhaseV2SplitTwoStage,
     'complex_phase_v3': QATLinearComplexPhaseV3,
     'complex_phase_v4': QATLinearComplexPhaseV4,
 }
@@ -354,11 +557,12 @@ def convert_to_inference_mode(model):
                 converted_count += 1
                 print(f"  -> Converting BitNet layer: {full_name}")
                 
-            elif isinstance(child, (QATLinearComplexPhaseV1, QATLinearComplexPhaseV2, 
+            elif isinstance(child, (QATLinearComplexPhaseV1, QATLinearComplexPhaseV1Split,
+                                   QATLinearComplexPhaseV2, QATLinearComplexPhaseV2Split, QATLinearComplexPhaseV2SplitTwoStage,
                                    QATLinearComplexPhaseV3, QATLinearComplexPhaseV4)):
-                if isinstance(child, QATLinearComplexPhaseV1):
+                if isinstance(child, (QATLinearComplexPhaseV1, QATLinearComplexPhaseV1Split)):
                     version = "v1"
-                elif isinstance(child, QATLinearComplexPhaseV2):
+                elif isinstance(child, (QATLinearComplexPhaseV2, QATLinearComplexPhaseV2Split, QATLinearComplexPhaseV2SplitTwoStage)):
                     version = "v2"
                 elif isinstance(child, QATLinearComplexPhaseV3):
                     version = "v3"
