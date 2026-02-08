@@ -185,24 +185,7 @@ def make_fake_attn_forward(orig_attn, group_size: int, rotary_emb=None):
         if attention_mask is not None:
             scores = scores + attention_mask
         """
-        """
-        if not hasattr(orig_attn, '_debug2'):
-            orig_attn._debug2 = True
-            print(f"[DEBUG2] position_ids is None: {position_ids is None}")
-            if position_ids is not None:
-                print(f"[DEBUG2] position_ids shape: {position_ids.shape}, min: {position_ids.min()}, max: {position_ids.max()}")
-            print(f"[DEBUG2] scores[0,0,0,:5]: {scores[0,0,0,:5]}")      # token 0 看 0~4
-            print(f"[DEBUG2] scores[0,0,0,-5:]: {scores[0,0,0,-5:]}")     # token 0 看最后5个（应为-inf）
-            print(f"[DEBUG2] scores[0,0,5,:10]: {scores[0,0,5,:10]}")     # token 5 看 0~9（6~9应为-inf）
-            print(f"[DEBUG2] scores[0,0,-1,:5]: {scores[0,0,-1,:5]}")     # 最后一个token看开头（应正常）
-            print(f"[DEBUG2] scores[0,0,-1,-5:]: {scores[0,0,-1,-5:]}")   # 最后一个token看结尾（应正常）
-            print(f"[DEBUG2] attn has rotary_emb: {hasattr(orig_attn, 'rotary_emb')}")
-            print(f"[DEBUG2] orig_attn.scaling: {orig_attn.scaling}")
-            # 对比：看看和不 apply RoPE 的结果差多少
-            q_raw = orig_attn.q_proj(hidden_states)
-            print(f"[DEBUG2] q_proj output[:3]: {q_raw[0,0,:3]}")
-            print(f"[DEBUG2] q after RoPE[:3]: {q_f[0,0,0,:3]}")
-        """
+        
         # softmax（浮点）
         attn_probs = F.softmax(scores, dim=-1)
 
