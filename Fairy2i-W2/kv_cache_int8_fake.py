@@ -12,9 +12,28 @@ from typing import List
 import torch
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
+try:
+    from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
+except ImportError:
+    def rotate_half(x):
+        x1 = x[..., : x.shape[-1] // 2]
+        x2 = x[..., x.shape[-1] // 2 :]
+        return torch.cat((-x2, x1), dim=-1)
 
+    def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+        cos = cos.unsqueeze(unsqueeze_dim)
+        sin = sin.unsqueeze(unsqueeze_dim)
+        q_embed = (q * cos) + (rotate_half(q) * sin)
+        k_embed = (k * cos) + (rotate_half(k) * sin)
+        return q_embed, k_embed
+    
 from model_module.qat_modules import replace_modules_for_qat, convert_to_inference_mode
-from model_module.quantization import fake_fp8_e4m3
+from model_module.quantization import (
+    fake_fp8_e4m3,
+    fake_fp8_e4m3_rescaled,
+    fake_fp8_e4m3_rescaled_safe,
+    fake_fp8_e4m3_twolevel_grid,
+)
 
 
 def block_quant_int8(x: torch.Tensor, group_size: int = 32, eps: float = 1e-8):
@@ -34,20 +53,20 @@ def block_quant_int8(x: torch.Tensor, group_size: int = 32, eps: float = 1e-8):
     x_g = x_pad.view(*x_pad.shape[:-1], new_last // g, g)
     max_abs = x_g.abs().amax(dim=-1)
     scale = torch.clamp(max_abs / 127.0, min=eps)
-    scale_fp8 = fake_fp8_e4m3(scale)
+    scale_fp8 = fake_fp8_e4m3_rescaled(scale)
     q = torch.clamp((x_g / scale.unsqueeze(-1)).round(), -128, 127).to(torch.int8)
     return q, scale_fp8, pad
 
 
 def block_dequant_int8(q: torch.Tensor, scale_fp8: torch.Tensor, pad: int, group_size: int = 32, out_last: int | None = None):
-    # 保持 scale 为浮点精度（假 fp8 存 fp16），避免被截断到 int8
-    x = q.float() * scale_fp8.to(device=q.device, dtype=torch.float16).unsqueeze(-1)
+    # 保持 scale 为浮点精度（假 fp8 存 bf16），避免被截断到 int8
+    x = q.float() * scale_fp8.to(device=q.device).unsqueeze(-1)
     x = x.view(*scale_fp8.shape[:-1], -1)
     if pad > 0:
         x = x[..., :-pad]
     if out_last is not None and x.shape[-1] != out_last:
         x = x[..., :out_last]
-    return x
+    return x.to(dtype=torch.bfloat16)
 
 
 def block_quant_int8_per_channel(v: torch.Tensor, group_tokens: int = 32, eps: float = 1e-8):
@@ -65,7 +84,7 @@ def block_quant_int8_per_channel(v: torch.Tensor, group_tokens: int = 32, eps: f
     v_g = v.view(B, H, G, group_tokens, D)        # [B,H,G,T,D]
     max_abs = v_g.abs().amax(dim=3)               # [B,H,G,D]
     scale = torch.clamp(max_abs / 127.0, min=eps)
-    scale_fp8 = fake_fp8_e4m3(scale)
+    scale_fp8 = fake_fp8_e4m3_rescaled(scale)
     q = torch.clamp((v_g / scale.unsqueeze(3)).round(), -128, 127).to(torch.int8)
     q = q.view(B, H, Lp, D)
     return q, scale_fp8, pad
@@ -75,21 +94,22 @@ def block_dequant_int8_per_channel(q: torch.Tensor, scale_fp8: torch.Tensor, pad
     B, H, Lp, D = q.shape
     G = scale_fp8.shape[2]
     q_g = q.view(B, H, G, group_tokens, D)
-    x = q_g.float() * scale_fp8.to(device=q.device, dtype=torch.float16).unsqueeze(3)
+    x = q_g.float() * scale_fp8.to(device=q.device).unsqueeze(3)
     x = x.view(B, H, Lp, D)
     if pad > 0:
         x = x[:, :, :-pad, :]
     if out_L is not None and x.shape[2] != out_L:
         x = x[:, :, :out_L, :]
-    return x
+    return x.to(dtype=torch.bfloat16)
 
 
 # ---- attention patch ----
-def make_fake_attn_forward(orig_attn, group_size: int):
+def make_fake_attn_forward(orig_attn, group_size: int, rotary_emb=None):
     """
     orig_attn: 原 SelfAttention 模块 (需有 q_proj/k_proj/v_proj/o_proj)
     """
     def forward(hidden_states, attention_mask=None, position_ids=None, past_key_value=None, **kwargs):
+        output_attentions = kwargs.get("output_attentions", False)
         bsz, q_len, hidden_size = hidden_states.shape
 
         # 输入假量化（per token，32 通道一组）
@@ -102,12 +122,6 @@ def make_fake_attn_forward(orig_attn, group_size: int):
         k = orig_attn.k_proj(hidden_states)
         v = orig_attn.v_proj(hidden_states)
 
-        # 假量化 Q/K
-        q_q, q_s, q_pad = block_quant_int8(q, group_size)
-        k_q, k_s, k_pad = block_quant_int8(k, group_size)
-        q_f = block_dequant_int8(q_q, q_s, q_pad, group_size)
-        k_f = block_dequant_int8(k_q, k_s, k_pad, group_size)
-
         # reshape 为多头
         num_heads = getattr(orig_attn, "num_heads", None)
         if num_heads is None:
@@ -116,10 +130,24 @@ def make_fake_attn_forward(orig_attn, group_size: int):
             num_heads = orig_attn.k_proj.out_features // orig_attn.head_dim
         if num_heads is None:
             raise AttributeError("Cannot infer num_heads from attention module.")
-        head_dim = k_f.shape[-1] // num_heads
-        q_f = q_f.view(bsz, q_len, num_heads, head_dim).transpose(1, 2)  # [B,H,L,D]
-        k_f = k_f.view(bsz, q_len, num_heads, head_dim).transpose(1, 2)
-
+        head_dim = k.shape[-1] // num_heads
+        q_f = q.view(bsz, q_len, num_heads, head_dim).transpose(1, 2)  # [B,H,L,D]
+        k_f = k.view(bsz, q_len, num_heads, head_dim).transpose(1, 2)
+        
+        # 旋转位置编码（RoPE）：按 HF 标准流程生成 cos/sin，再旋转
+        _rope = rotary_emb or getattr(orig_attn, "rotary_emb", None)
+        if _rope is not None:
+            cos, sin = _rope(k_f, position_ids)
+            q_f, k_f = apply_rotary_pos_emb(q_f, k_f, cos, sin, unsqueeze_dim=1)
+        else:
+            raise RuntimeError("rotary_emb not found! RoPE will not be applied, results will be wrong.")
+             
+        # RoPE 之后再做假量化 Q/K（避免位置信息被量化前破坏）
+        q_q, q_s, q_pad = block_quant_int8(q_f, group_size)
+        k_q, k_s, k_pad = block_quant_int8(k_f, group_size)
+        q_f = block_dequant_int8(q_q, q_s, q_pad, group_size)
+        k_f = block_dequant_int8(k_q, k_s, k_pad, group_size)
+        
         # 处理 KV cache
         if past_key_value is not None:
             pk, pv = past_key_value  # [B,H,Lpast,D]
@@ -132,21 +160,60 @@ def make_fake_attn_forward(orig_attn, group_size: int):
         # 缩放 & scores
         q_f = q_f * orig_attn.scaling
         scores = torch.matmul(q_f, k_f.transpose(-1, -2))  # [B,H,L,L]
-
+        
+        # causal mask：当 HF 外层未传入 attention_mask 时，手动构建下三角 mask
         if attention_mask is not None:
             scores = scores + attention_mask
-
+        else:
+            total_len = scores.shape[-1]  # 包含 past 长度
+            causal_mask = torch.triu(
+                torch.full((q_len, total_len), float("-inf"), device=scores.device, dtype=scores.dtype),
+                diagonal=total_len - q_len + 1,
+            )
+            scores = scores + causal_mask.unsqueeze(0).unsqueeze(0)
+       
+        """
+        if not hasattr(orig_attn, '_debug_printed'):
+            orig_attn._debug_printed = True
+            print(f"[DEBUG] attention_mask is None: {attention_mask is None}")
+            if attention_mask is not None:
+                print(f"[DEBUG] attention_mask shape: {attention_mask.shape}, min: {attention_mask.min()}, max: {attention_mask.max()}")
+            print(f"[DEBUG] scaling: {orig_attn.scaling}")
+            print(f"[DEBUG] scores shape: {scores.shape}, min: {scores.min():.4f}, max: {scores.max():.4f}")
+            print(f"[DEBUG] q_f shape after RoPE: {q_f.shape}")
+            print(f"[DEBUG] k_f shape after RoPE: {k_f.shape}")
+        if attention_mask is not None:
+            scores = scores + attention_mask
+        """
+        """
+        if not hasattr(orig_attn, '_debug2'):
+            orig_attn._debug2 = True
+            print(f"[DEBUG2] position_ids is None: {position_ids is None}")
+            if position_ids is not None:
+                print(f"[DEBUG2] position_ids shape: {position_ids.shape}, min: {position_ids.min()}, max: {position_ids.max()}")
+            print(f"[DEBUG2] scores[0,0,0,:5]: {scores[0,0,0,:5]}")      # token 0 看 0~4
+            print(f"[DEBUG2] scores[0,0,0,-5:]: {scores[0,0,0,-5:]}")     # token 0 看最后5个（应为-inf）
+            print(f"[DEBUG2] scores[0,0,5,:10]: {scores[0,0,5,:10]}")     # token 5 看 0~9（6~9应为-inf）
+            print(f"[DEBUG2] scores[0,0,-1,:5]: {scores[0,0,-1,:5]}")     # 最后一个token看开头（应正常）
+            print(f"[DEBUG2] scores[0,0,-1,-5:]: {scores[0,0,-1,-5:]}")   # 最后一个token看结尾（应正常）
+            print(f"[DEBUG2] attn has rotary_emb: {hasattr(orig_attn, 'rotary_emb')}")
+            print(f"[DEBUG2] orig_attn.scaling: {orig_attn.scaling}")
+            # 对比：看看和不 apply RoPE 的结果差多少
+            q_raw = orig_attn.q_proj(hidden_states)
+            print(f"[DEBUG2] q_proj output[:3]: {q_raw[0,0,:3]}")
+            print(f"[DEBUG2] q after RoPE[:3]: {q_f[0,0,0,:3]}")
+        """
         # softmax（浮点）
         attn_probs = F.softmax(scores, dim=-1)
 
         # softmax 后行量化（每 query 行分组）
         ap_q, ap_s, ap_pad = block_quant_int8(attn_probs, group_size)
         attn_probs_f = block_dequant_int8(ap_q, ap_s, ap_pad, group_size, out_last=attn_probs.shape[-1])
-
+        #attn_probs_f = attn_probs
         # 假量化 V（按 channel 分组，对序列维共享 scale）
         v_q, v_s, v_pad = block_quant_int8_per_channel(v, group_tokens=group_size)
         v_f = block_dequant_int8_per_channel(v_q, v_s, v_pad, group_tokens=group_size, out_L=k_f.shape[2])
-
+        #v_f = v.to(dtype=attn_probs.dtype) 
         # 上下文
         context = torch.matmul(attn_probs_f, v_f)  # [B,H,L,D]
         context = context.transpose(1, 2).contiguous().view(bsz, q_len, hidden_size)
@@ -154,8 +221,12 @@ def make_fake_attn_forward(orig_attn, group_size: int):
         # o_proj 保持浮点（若已替换为 split/two-stage，使用替换后的权重）
         context = context.to(dtype=orig_attn.o_proj.weight.dtype)
         out = orig_attn.o_proj(context)
-        # 与当前 transformers 版本保持一致：返回 (attn_output, attn_weights/None)
-        return out, None
+        # 与 HF LlamaAttention 接口保持一致：
+        # - flash_attention_2 路径返回 2 元组 (attn_output, present_kv)
+        # - eager 路径返回 3 元组 (attn_output, attn_weights/None, present_kv)
+        attn_weights = attn_probs_f if output_attentions else None
+        present = (k_f, v_f)
+        return out, attn_weights
     return forward
 
 
@@ -173,7 +244,12 @@ def make_fake_mlp_forward(orig_mlp, group_size: int):
         gate = orig_mlp.gate_proj(x_f)
         up = orig_mlp.up_proj(x_f)
         hidden = orig_mlp.act_fn(gate) * up
-        out = orig_mlp.down_proj(hidden)
+
+        h_q, h_s, h_pad = block_quant_int8(hidden, group_size)
+        hidden_f = block_dequant_int8(h_q, h_s, h_pad, group_size, out_last=hidden.shape[-1])
+        hidden_f = hidden_f.to(dtype=orig_mlp.down_proj.weight.dtype)
+        
+        out = orig_mlp.down_proj(hidden_f)
         return out
     return forward
 
@@ -186,10 +262,14 @@ def patch_mlp(model, layers: List[int], group_size: int):
 
 
 def patch_attn(model, layers: List[int], group_size: int):
+    rotary_emb = None
+    if hasattr(model.model, "rotary_emb"):
+        rotary_emb = model.model.rotary_emb
     for idx, layer in enumerate(model.model.layers):
         if idx in layers:
             attn = layer.self_attn
-            layer.self_attn.forward = make_fake_attn_forward(attn, group_size)
+            rope = rotary_emb or getattr(layer, "rotary_emb", None) or getattr(attn, "rotary_emb", None)
+            layer.self_attn.forward = make_fake_attn_forward(attn, group_size, rotary_emb=rope)
 
 
 # ---- main demo ----
