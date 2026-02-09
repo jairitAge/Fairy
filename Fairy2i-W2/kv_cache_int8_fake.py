@@ -102,6 +102,74 @@ def block_dequant_int8_per_channel(q: torch.Tensor, scale_fp8: torch.Tensor, pad
         x = x[:, :, :out_L, :]
     return x.to(dtype=torch.bfloat16)
 
+def block_quant_int4(x: torch.Tensor, group_size: int = 32, eps: float = 1e-8):
+    """
+    对称 int4，沿最后一维分组；返回 (q_int4, scale_fake_fp8)。
+    量化区间 [-8, 7]，scale = max_abs / 7。
+    """
+    last = x.shape[-1]
+    g = group_size
+    if last % g != 0:
+        pad = g - last % g
+        x_pad = F.pad(x, (0, pad), value=0.0)
+    else:
+        pad = 0
+        x_pad = x
+    new_last = x_pad.shape[-1]
+    x_g = x_pad.view(*x_pad.shape[:-1], new_last // g, g)
+    max_abs = x_g.abs().amax(dim=-1)
+    scale = torch.clamp(max_abs / 7.0, min=eps)
+    scale_fp8 = fake_fp8_e4m3_rescaled(scale)
+    q = torch.clamp((x_g / scale_fp8.unsqueeze(-1)).round(), -8, 7).to(torch.int8)
+    return q, scale_fp8, pad
+
+
+def block_dequant_int4(q: torch.Tensor, scale_fp8: torch.Tensor, pad: int, group_size: int = 32, out_last: int | None = None):
+    """
+    与 block_quant_int4 配套的反量化；输出 bf16。
+    """
+    x = q.float() * scale_fp8.to(device=q.device).unsqueeze(-1)
+    x = x.view(*scale_fp8.shape[:-1], -1)
+    if pad > 0:
+        x = x[..., :-pad]
+    if out_last is not None and x.shape[-1] != out_last:
+        x = x[..., :out_last]
+    return x.to(dtype=torch.bfloat16)
+
+def block_quant_int4_per_channel(v: torch.Tensor, group_tokens: int = 32, eps: float = 1e-8):
+    """
+    针对 V 的对称 int4 量化：输入 [B,H,L,D]，按 token 维每 group_tokens 一组共享 scale。
+    量化区间 [-8,7]，scale = max_abs / 7。
+    """
+    B, H, L, D = v.shape
+    pad = (group_tokens - L % group_tokens) % group_tokens
+    if pad > 0:
+        v = F.pad(v, (0, 0, 0, pad))
+    Lp = v.shape[2]
+    G = Lp // group_tokens
+    v_g = v.view(B, H, G, group_tokens, D)
+    max_abs = v_g.abs().amax(dim=3)               # [B,H,G,D]
+    scale = torch.clamp(max_abs / 7.0, min=eps)
+    scale_fp8 = fake_fp8_e4m3_rescaled(scale)
+    q = torch.clamp((v_g / scale.unsqueeze(3)).round(), -8, 7).to(torch.int8)
+    q = q.view(B, H, Lp, D)
+    return q, scale_fp8, pad
+
+
+def block_dequant_int4_per_channel(q: torch.Tensor, scale_fp8: torch.Tensor, pad: int, group_tokens: int = 32, out_L: int | None = None):
+    """
+    与 block_quant_int4_per_channel 配套的反量化，输出 bf16。
+    """
+    B, H, Lp, D = q.shape
+    G = scale_fp8.shape[2]
+    q_g = q.view(B, H, G, group_tokens, D)
+    x = q_g.float() * scale_fp8.to(device=q.device).unsqueeze(3)
+    x = x.view(B, H, Lp, D)
+    if pad > 0:
+        x = x[:, :, :-pad, :]
+    if out_L is not None and x.shape[2] != out_L:
+        x = x[:, :, :out_L, :]
+    return x.to(dtype=torch.bfloat16)
 
 # ---- attention patch ----
 def make_fake_attn_forward(orig_attn, group_size: int, rotary_emb=None):
