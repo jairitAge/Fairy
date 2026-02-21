@@ -80,6 +80,139 @@ def fake_fp8_e4m3(x: torch.Tensor):
 
 
 @torch.no_grad()
+def fake_fp8_e4m3_rescaled(x: torch.Tensor, target_amax: float = 128.0, eps: float = 1e-12):
+    """
+    假 FP8(E4M3) 量化，增加“缩放因子”以避免小幅值落入次正规/0 区域。
+
+    原理：按张量级 amax 计算放大倍率 mult = target_amax / (amax+eps)，
+    先将数值放大再做 fake_fp8_e4m3 量化，最后按 1/mult 拉回。
+
+    说明：
+    - target_amax 可设在 64~240 之间（默认为 128），把最大值压到 FP8 的舒适区。
+    - 返回的值仍是 fp16/bf16 存储，不额外返回 mult，便于直接替换原函数用法。
+    """
+    amax = x.abs().amax()
+    mult = target_amax / (amax + eps)
+    x_scaled = x * mult
+    x_q = fake_fp8_e4m3(x_scaled)
+    x_deq = x_q / mult
+    return x_deq
+
+
+@torch.no_grad()
+def fake_fp8_e4m3_rescaled_safe(
+    x: torch.Tensor,
+    target_amax: float = 128.0,
+    max_mult: float = 16.0,
+    eps: float = 1e-12,
+):
+    """
+    更稳健的“放缩 + 假 FP8(E4M3)”：
+    - 仅在 amax 小于 target_amax 时放大，避免对本就较大的张量进行压缩。
+    - 放大倍率 mult 还会被限制在 [1, max_mult]，防止小幅值被极端放大。
+
+    参数：
+      target_amax: 希望把张量最大值推到的目标幅度（经验值可 64~128）。
+      max_mult: 放大倍率上限（默认 16），控制过度放大。
+      eps: 数值稳定项。
+    返回：
+      量化-反量化后的张量（fp16/bf16），可直接替换原 fake_fp8_e4m3 的用法。
+    """
+    amax = x.abs().amax()
+    # 仅放大，不压缩；并限制最大放大倍率
+    need_up = amax < target_amax
+    mult = torch.where(need_up, target_amax / (amax + eps), torch.ones_like(amax))
+    mult = torch.clamp(mult, 1.0, max_mult)
+
+    x_scaled = x * mult
+    x_q = fake_fp8_e4m3(x_scaled)
+    x_deq = x_q / mult
+    return x_deq
+
+
+@torch.no_grad()
+def fake_fp8_e4m3_twolevel(
+    x: torch.Tensor,
+    target_amax: float = 128.0,
+    max_mult: float = 16.0,
+    min_mult: float = 1.0,
+    eps: float = 1e-12,
+):
+    """
+    更接近两级缩放思路的假 FP8(E4M3)：
+    - 仅当 amax < target_amax 时放大；不做压缩。
+    - 放大倍率 mult 被限制在 [min_mult, max_mult]，默认只放大、不缩小。
+    - 先放大 -> 假 fp8 -> 再除回 mult。
+    用途：激活/scale 量化时，避免小幅值落在 E4M3 的次正规/0 区域，同时不极端放大。
+    """
+    amax = x.abs().amax()
+    need_up = amax < target_amax
+    mult = torch.where(need_up, target_amax / (amax + eps), torch.ones_like(amax))
+    mult = torch.clamp(mult, min_mult, max_mult)
+
+    x_scaled = x * mult
+    x_q = fake_fp8_e4m3(x_scaled)
+    x_deq = x_q / mult
+    return x_deq
+
+
+@torch.no_grad()
+def fake_fp8_e4m3_grid(x: torch.Tensor, rounding: str = "nearest") -> torch.Tensor:
+    """
+    直接按 E4M3 网格取整的单级假量化（不含放缩）。
+    - 指数 4bits, mantissa 3bits, bias=7，最大值 448。
+    - rounding: 'nearest' 或 'ceil'。
+    """
+    max_val = 448.0
+    n_mantissa_bits = 3
+    bias = 7
+    max_exp = 8.0          # 最大有效指数
+    min_exp = 1.0 - bias   # -6
+
+    sign = torch.sign(x)
+    vals = torch.abs(x).clamp(min=1e-32)
+
+    log2_vals = torch.floor(torch.log2(vals))
+    exp = torch.clamp(log2_vals, min=min_exp, max=max_exp)
+    step = torch.pow(2.0, exp - n_mantissa_bits)
+
+    if rounding == "nearest":
+        q = torch.round(vals / step) * step
+    elif rounding == "ceil":
+        q = torch.ceil(vals / step) * step
+    else:
+        raise ValueError("rounding must be 'nearest' or 'ceil'")
+
+    q = torch.clamp(q, max=max_val)
+    return (q * sign).to(x.dtype)
+
+
+@torch.no_grad()
+def fake_fp8_e4m3_twolevel_grid(
+    x: torch.Tensor,
+    target_amax: float = 128.0,
+    min_mult: float = 0.25,
+    max_mult: float = 16.0,
+    rounding: str = "nearest",
+    eps: float = 1e-12,
+):
+    """
+    两级：外层放缩 + E4M3 网格取整。
+    - 外层仅在 amax<target_amax 时放大；同时 mult 限制在 [min_mult, max_mult]。
+    - 内层用 fake_fp8_e4m3_grid 做网格量化。
+    """
+    amax = x.abs().amax()
+    need_up = amax < target_amax
+    mult = torch.where(need_up, target_amax / (amax + eps), torch.ones_like(amax))
+    mult = torch.clamp(mult, min_mult, max_mult)
+
+    x_scaled = x * mult
+    x_q = fake_fp8_e4m3_grid(x_scaled, rounding=rounding)
+    x_deq = x_q / mult
+    return x_deq
+
+
+@torch.no_grad()
 def quantize_complex_tensor_code(w_real: torch.Tensor, w_imag: torch.Tensor):
     """
     PhaseQuant V1：返回符号码 {-1,0,1} 与对应 scale（标量），便于拆分存储。
