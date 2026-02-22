@@ -1,0 +1,31 @@
+{
+  "results": {
+    "arc_easy": {
+      "acc": 0.7218013468013468,
+      "acc_stderr": 0.009195059601583896,
+      "acc_norm": 0.6944444444444444,
+      "acc_norm_stderr": 0.009452181213593458
+    },
+    "arc_challenge": {
+      "acc": 0.3984641638225256,
+      "acc_stderr": 0.014306946052735565,
+      "acc_norm": 0.42235494880546076,
+      "acc_norm_stderr": 0.014434138713379976
+    }
+  },
+  "versions": {
+    "arc_easy": 0,
+    "arc_challenge": 0
+  },
+  "config": {
+    "model": "/home/model/Fairy2i-W2",
+    "model_args": null,
+    "num_fewshot": 0,
+    "batch_size": 1,
+    "device": null,
+    "no_cache": true,
+    "limit": null,
+    "bootstrap_iters": 100000,
+    "description_dict": null
+  }
+}
