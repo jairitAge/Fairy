@@ -246,9 +246,16 @@ class QATLinearComplexPhaseV2SplitTwoStage(nn.Linear):
 
     def forward(self, x):
         self._prepare_codes()
+        # 修改思路：
+        # - two-stage 的核心算法（两阶段量化 + 两路累加）不改；
+        # - 但在 Transformers/Llama 推理里，Linear 常直接吃到 3D hidden_states: [bs, seq, hidden]。
+        #   如果用 x[:, :m] 会把 seq 维当成特征维切分，导致 matmul 维度不匹配。
+        # - 因此这里只做形状适配：先展平成 2D，再沿最后一维 split，算完 reshape 回原形状。
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1])
         A = self.weight
         n, m = A.shape[0] // 2, A.shape[1] // 2
-        x1, x2 = x[:, :m], x[:, m:]
+        x1, x2 = x2d[:, :m], x2d[:, m:]
 
         def block_gemm(x1, x2, W_re_c, W_im_c, U_re_c, U_im_c, W_re_s, W_im_s, U_re_s, U_im_s):
             # W branch
@@ -273,10 +280,10 @@ class QATLinearComplexPhaseV2SplitTwoStage(nn.Linear):
         )
         y_top = y1_top + y2_top
         y_bot = y1_bot + y2_bot
-        y = torch.cat([y_top, y_bot], dim=1)
+        y2d = torch.cat([y_top, y_bot], dim=1)
         if self.bias is not None:
-            y = y + self.bias
-        return y
+            y2d = y2d + self.bias
+        return y2d.reshape(*orig_shape[:-1], 2 * n)
 class QATLinearComplexPhaseV3(nn.Linear):
     """Complex-Phase V3 QAT linear layer (2-step residual)"""
     def __init__(self, *args, **kwargs):
@@ -341,19 +348,29 @@ class QATLinearComplexPhaseV4(nn.Linear):
 
         return F.linear(x, A_quant, self.bias)
 
+# NOTE（修改思路）：
+# 当前版本要求“推理时强制走新的 two-stage 算法”，避免任何地方误切回旧的 v2/v3/v4 或其它 demo 路径。
+# 所以这里仅保留 complex_phase_v2_split_two_stage，其它替换方法全部注释掉（需要时再手动恢复）。
 METHOD_MAP = {
-    'bitnet': QATLinearBitNet,
-    'complex_phase_v1': QATLinearComplexPhaseV1,
-    'complex_phase_v1_split': QATLinearComplexPhaseV1Split,
-    'complex_phase_v2': QATLinearComplexPhaseV2,
-    'complex_phase_v2_split': QATLinearComplexPhaseV2Split,
+    # 'bitnet': QATLinearBitNet,
+    # 'complex_phase_v1': QATLinearComplexPhaseV1,
+    # 'complex_phase_v1_split': QATLinearComplexPhaseV1Split,
+    # 'complex_phase_v2': QATLinearComplexPhaseV2,
+    # 'complex_phase_v2_split': QATLinearComplexPhaseV2Split,
     'complex_phase_v2_split_two_stage': QATLinearComplexPhaseV2SplitTwoStage,
-    'complex_phase_v3': QATLinearComplexPhaseV3,
-    'complex_phase_v4': QATLinearComplexPhaseV4,
+    # 'complex_phase_v3': QATLinearComplexPhaseV3,
+    # 'complex_phase_v4': QATLinearComplexPhaseV4,
 }
 
 def replace_modules_for_qat(model: nn.Module, method: str, skip_lm_head: bool = False):
     """Recursively replace nn.Linear layers in the model with QAT layers"""
+    # 修改思路：这里直接禁用其它 method；一旦传入旧方法名，立刻报错，
+    # 避免“看起来替换了，但推理实际走了老实现/老路径”的情况。
+    if method != "complex_phase_v2_split_two_stage":
+        raise ValueError(
+            f"Replacement method {method!r} is disabled. "
+            "Only 'complex_phase_v2_split_two_stage' is allowed in this repo version."
+        )
     if method not in METHOD_MAP:
         raise ValueError(f"Unknown method: {method}. Available methods: {list(METHOD_MAP.keys())}")
 
@@ -534,59 +551,36 @@ class InferenceOptimizedComplexPhase(nn.Linear):
 def convert_to_inference_mode(model):
     """Convert QAT modules to inference-optimized version (permanently modifies model weights)"""
     converted_count = 0
+    skipped_count = 0
     
     def _convert_module(module, name_path=""):
-        nonlocal converted_count
+        nonlocal converted_count, skipped_count
         
         for name, child in list(module.named_children()):
             full_name = f"{name_path}.{name}" if name_path else name
             
-            if isinstance(child, QATLinearBitNet):
-                new_module = InferenceOptimizedBitNet(
-                    child.in_features, 
-                    child.out_features, 
-                    bias=child.bias is not None,
-                    device=child.weight.device,
-                    dtype=child.weight.dtype
-                )
-                new_module.weight.data.copy_(child.weight.data)
-                if child.bias is not None:
-                    new_module.bias.data.copy_(child.bias.data)
-                
-                setattr(module, name, new_module)
-                converted_count += 1
-                print(f"  -> Converting BitNet layer: {full_name}")
-                
-            elif isinstance(child, (QATLinearComplexPhaseV1, QATLinearComplexPhaseV1Split,
-                                   QATLinearComplexPhaseV2, QATLinearComplexPhaseV2Split, QATLinearComplexPhaseV2SplitTwoStage,
-                                   QATLinearComplexPhaseV3, QATLinearComplexPhaseV4)):
-                if isinstance(child, (QATLinearComplexPhaseV1, QATLinearComplexPhaseV1Split)):
-                    version = "v1"
-                elif isinstance(child, (QATLinearComplexPhaseV2, QATLinearComplexPhaseV2Split, QATLinearComplexPhaseV2SplitTwoStage)):
-                    version = "v2"
-                elif isinstance(child, QATLinearComplexPhaseV3):
-                    version = "v3"
-                elif isinstance(child, QATLinearComplexPhaseV4):
-                    version = "v4"
-                
-                new_module = InferenceOptimizedComplexPhase(
-                    version=version,
-                    in_features=child.in_features, 
-                    out_features=child.out_features, 
-                    bias=child.bias is not None,
-                    device=child.weight.device,
-                    dtype=child.weight.dtype
-                )
-                new_module.weight.data.copy_(child.weight.data)
-                if child.bias is not None:
-                    new_module.bias.data.copy_(child.bias.data)
-                
-                setattr(module, name, new_module)
-                converted_count += 1
-                print(f"  -> Converting ComplexPhase{version.upper()} layer: {full_name}")
+            # 修改思路：
+            # 之前的问题点在这里：convert_to_inference_mode 会把你的 TwoStage 层“按 v2”转换成旧推理实现，
+            # 从而直接回落到原始 V2（你的 two-stage/twostagesplit 前向就不生效了）。
+            # 所以这里明确跳过 TwoStage：保留你原有实现不变。
+            if isinstance(child, QATLinearComplexPhaseV2SplitTwoStage):
+                skipped_count += 1
+                # print(f"  -> Skipping conversion for TwoStage layer (keep original): {full_name}")
             else:
+                # 修改思路：
+                # 其它 inference conversion 分支在本仓库版本里全部禁用。
+                # 原因：任何“推理优化转换”都可能把模块换成别的实现，带来不可控的算法回退。
+                # 这里仅递归遍历，不做类型替换。
+                #
+                # If you need them back, re-enable the conversion branches below:
+                #
+                # - QATLinearBitNet -> InferenceOptimizedBitNet
+                # - QATLinearComplexPhase(V1/V2/V3/V4) -> InferenceOptimizedComplexPhase
+                #
                 _convert_module(child, full_name)
     
     _convert_module(model)
     print(f"Converted {converted_count} QAT layers to inference-optimized version")
+    if skipped_count:
+        print(f"Skipped {skipped_count} TwoStage QAT layers (kept original implementation)")
     return model

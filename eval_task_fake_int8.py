@@ -32,7 +32,11 @@ if REPO_ROOT not in sys.path:
 
 from eval.eval_utils import LMEvalAdaptor  # noqa: E402
 from kv_cache_int8_fake import patch_attn, patch_mlp  # noqa: E402
-from model_module.qat_modules import replace_modules_for_qat, convert_to_inference_mode  # noqa: E402
+from model_module.qat_modules import (  # noqa: E402
+    QATLinearComplexPhaseV2SplitTwoStage,
+    replace_modules_for_qat,
+    convert_to_inference_mode,
+)
 
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -124,6 +128,38 @@ def main(args: argparse.Namespace) -> None:
     else:
         logging.info("replace_method disabled (no weight replacement)")
 
+    # 修改思路（推理时验证替换是否真正生效）：
+    # - 仅“看到替换日志”不够，必须确认 forward 真的走到了 TwoStage 层；
+    # - 这里用 forward hook 做运行时探针：一旦命中就打印 [VERIFY]；
+    # - 如果整个推理过程都没命中，就直接抛错，避免悄悄回落到旧实现。
+    two_stage_probe = None
+    two_stage_called = {"flag": False, "name": None, "cls": None}
+    if rm == "complex_phase_v2_split_two_stage":
+        two_stage_hits = []
+        for n, m in model.named_modules():
+            if isinstance(m, QATLinearComplexPhaseV2SplitTwoStage):
+                two_stage_hits.append((n, m))
+        if not two_stage_hits:
+            raise RuntimeError(
+                "replace_method=complex_phase_v2_split_two_stage but no QATLinearComplexPhaseV2SplitTwoStage found in model. "
+                "This means the replacement did not take effect (or all eligible Linear layers were skipped)."
+            )
+
+        logging.info(f"[VERIFY] TwoStage modules found: {len(two_stage_hits)} (hooking the first one)")
+        probe_name, probe_mod = two_stage_hits[0]
+
+        def _pre_hook(mod, inputs):
+            if not two_stage_called["flag"]:
+                two_stage_called["flag"] = True
+                two_stage_called["name"] = probe_name
+                two_stage_called["cls"] = mod.__class__.__name__
+                logging.info(
+                    f"[VERIFY] TwoStage layer called in forward: name={probe_name!r} cls={mod.__class__.__name__} "
+                    f"_quant_ready={getattr(mod, '_quant_ready', None)}"
+                )
+
+        probe_mod.register_forward_pre_hook(_pre_hook)
+
     # Step 4: apply fake-int8 patches (match fake_int8_ppl.py)
     n_layers = int(model.config.num_hidden_layers)
     layers = _parse_layers(args.layers, n_layers)
@@ -169,6 +205,11 @@ def main(args: argparse.Namespace) -> None:
         print("=== END SANITY CHECK ===\n")
 
     if args.skip_tasks:
+        if rm == "complex_phase_v2_split_two_stage" and not two_stage_called["flag"]:
+            raise RuntimeError(
+                "[VERIFY] TwoStage layer was NOT called during generation sanity check. "
+                "This indicates inference did not hit your two-stage implementation."
+            )
         logging.info("skip_tasks=True, exiting after generation sanity check")
         return
 
@@ -185,6 +226,12 @@ def main(args: argparse.Namespace) -> None:
     )
 
     print(evaluator.make_table(results))
+
+    if rm == "complex_phase_v2_split_two_stage" and not two_stage_called["flag"]:
+        raise RuntimeError(
+            "[VERIFY] TwoStage layer was NOT called during lm-eval inference. "
+            "This indicates inference did not hit your two-stage implementation."
+        )
 
     if args.output_path:
         out_dir = os.path.dirname(args.output_path)

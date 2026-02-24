@@ -24,7 +24,11 @@ if REPO_ROOT not in sys.path:
 
 from eval.eval_utils import get_test_dataset
 from kv_cache_int8_fake import patch_attn, patch_mlp
-from model_module.qat_modules import replace_modules_for_qat, convert_to_inference_mode
+from model_module.qat_modules import (
+    QATLinearComplexPhaseV2SplitTwoStage,
+    replace_modules_for_qat,
+    convert_to_inference_mode,
+)
 
 
 # ====== Config (modify as needed) ======
@@ -72,6 +76,32 @@ def main():
         replace_modules_for_qat(model, replace_method, skip_lm_head=skip_lm_head)
         convert_to_inference_mode(model)
 
+        # 修改思路（推理时验证替换是否真正生效）：
+        # - replace_modules_for_qat 只能保证“结构上替换过”，但不能保证推理路径一定会命中该层；
+        # - 这里挂一个 forward hook：推理一旦真正跑到 TwoStage 层就打印 [VERIFY]；
+        # - 如果 sanity generation 结束都没命中，就直接报错，避免误以为在跑新算法。
+        if replace_method == "complex_phase_v2_split_two_stage":
+            hits = [(n, m) for n, m in model.named_modules() if isinstance(m, QATLinearComplexPhaseV2SplitTwoStage)]
+            if not hits:
+                raise RuntimeError(
+                    "replace_method=complex_phase_v2_split_two_stage but no QATLinearComplexPhaseV2SplitTwoStage found in model. "
+                    "Replacement did not take effect (or all eligible Linear layers were skipped)."
+                )
+            print(f"[VERIFY] TwoStage modules found: {len(hits)} (hooking the first one)")
+            called = {"flag": False}
+
+            probe_name, probe_mod = hits[0]
+
+            def _pre_hook(mod, inputs):
+                if not called["flag"]:
+                    called["flag"] = True
+                    print(
+                        f"[VERIFY] TwoStage layer called in forward: name={probe_name!r} cls={mod.__class__.__name__} "
+                        f"_quant_ready={getattr(mod, '_quant_ready', None)}"
+                    )
+
+            probe_mod.register_forward_pre_hook(_pre_hook)
+
     # apply fake-int8 patches (all layers)
     num_layers = model.config.num_hidden_layers
     patch_attn(model, list(range(num_layers)), group_size)
@@ -117,6 +147,11 @@ def main():
         print("\nCONTINUATION:")
         print(cont_text)
         print("=== END SANITY CHECK ===\n")
+        if replace_method == "complex_phase_v2_split_two_stage" and "called" in locals() and not called["flag"]:
+            raise RuntimeError(
+                "[VERIFY] TwoStage layer was NOT called during generation sanity check. "
+                "This indicates inference did not hit your two-stage implementation."
+            )
 
     print(f"Preparing dataset: {dataset_name}, seqlen={seqlen}")
     testdata = get_test_dataset(dataset_name, tokenizer, seqlen=seqlen)
