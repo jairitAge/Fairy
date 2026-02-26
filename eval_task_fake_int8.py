@@ -43,7 +43,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 
 # ====== Config (modify as needed) ======
 # Keep the same style as fake_int8_ppl.py (29-40)
-hf_path = "/home/model/Fairy2i-W2"
+hf_path = "/home/model"
 device = "cuda:0"
 ctx_size = 2048
 group_size = 32
@@ -53,11 +53,11 @@ replace_method = "complex_phase_v2_split_two_stage"
 skip_lm_head = False
 
 tasks = "arc_easy,arc_challenge,hellaswag,piqa,winogrande"
-batch_size = 1
+batch_size = 16
 num_fewshot = 0
 attn_impl = None  # Align with fake_int8_ppl.py default (None)
 layers = None     # comma separated; default patches all layers
-output_path = None
+output_path = "/home/Fairy/output/task_gs32_0224.json"
 
 # Generation sanity check (print continuation before lm-eval)
 gen_prompt = "Explain activation quantization and give two additional points:"

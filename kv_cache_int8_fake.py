@@ -120,7 +120,7 @@ def block_quant_int4(x: torch.Tensor, group_size: int = 32, eps: float = 1e-8):
     max_abs = x_g.abs().amax(dim=-1)
     scale = torch.clamp(max_abs / 7.0, min=eps)
     scale_fp8 = fake_fp8_e4m3_rescaled(scale)
-    q = torch.clamp((x_g / scale_fp8.unsqueeze(-1)).round(), -8, 7).to(torch.int8)
+    q = torch.clamp((x_g / scale.unsqueeze(-1)).round(), -8, 7).to(torch.int8)
     return q, scale_fp8, pad
 
 

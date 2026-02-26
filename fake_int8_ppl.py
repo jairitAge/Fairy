@@ -32,16 +32,16 @@ from model_module.qat_modules import (
 
 
 # ====== Config (modify as needed) ======
-model_path = "/home/model/Fairy2i-W2"
-device = "cuda:3"
+model_path = "/home/model"
+device = "cuda:0"
 seqlen = 2048
 group_size = 32
 
 # choose one of: None / "complex_phase_v2" / "complex_phase_v2_split" / "complex_phase_v2_split_two_stage"
 replace_method = "complex_phase_v2_split_two_stage"
-skip_lm_head = False
+skip_lm_head = True
 
-dataset_name = "wikitext2"  # or "c4"
+dataset_name = "c4"   # or "c4" "wikitext2"
 
 # Generation sanity check (quick, before PPL)
 gen_prompt = "Explain activation quantization and give two additional points:"
@@ -50,7 +50,7 @@ gen_do_sample = True
 gen_temperature = 0.8
 gen_top_p = 0.9
 # NOTE: algorithm-side KV-cache interface is not guaranteed; default to no-cache here.
-gen_use_cache = False
+gen_use_cache = false
 # =======================================
 
 
