@@ -1,0 +1,38 @@
+# ===== Not for publication (per project owner) =====
+# paper draft (work in progress)
+complex_llm/
+# source paper / algorithm this work builds on
+arXiv-2512.02901v3/
+
+# ===== OS / editor junk =====
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/
+*.so
+
+# ===== Experiment outputs / artifacts =====
+results/
+dumps/
+dumps_*/
+checkpoints/
+wandb/
+*.log
+
+# Weight / activation dumps exported by the analysis scripts
+*.csv
+*.png
+*.npy
+*.pt
+*.safetensors
+
+# Large local datasets
+new_dataset_*/
+dataset_*_aligned/
